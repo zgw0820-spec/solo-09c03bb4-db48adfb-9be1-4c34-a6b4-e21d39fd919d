@@ -55,6 +55,7 @@ curl http://localhost:8000/health
 | `POST /api/analyze` | JSON：直接提交成员表与各 rank 调用数组（数组下标即行号） |
 | `POST /api/analyze/files` | multipart：上传 `groups.txt` 与若干 `rank_<id>.txt` |
 | `POST /api/analyze/dir` | 表单 `path=<子目录>`：读取 `MPI_DATA_ROOT` 下目录中的文件 |
+| `POST /api/schedule` | JSON：提交分析 API 同款计划、各 rank 槽位上限与至多 8 条 WAIT 提前候选，求移动最少的可行调整方案 |
 | `GET /health` | 健康检查 |
 
 交互式文档：`http://localhost:8000/docs`。
@@ -162,6 +163,115 @@ curl -s -X POST http://localhost:8000/api/analyze/dir -F path=samples/missing-in
              "source": "json rank r0", "rank": "r0", "line": 1}}
 ```
 
+## 提交前槽位规划：`POST /api/schedule`
+
+MPI 作业真正提交前，还需要确认每个 rank 的**非阻塞请求槽位**够用：
+一次 `IBARRIER` 发起占一个槽位，对应 `WAIT` 返回才释放。本入口在原同步
+语义之上做槽位规划，回答“能不能只靠提前少数几条 `WAIT`，让计划用现有
+槽位跑完”。
+
+### 请求字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `groups` / `plans` | 与 `/api/analyze` 的 JSON 计划**完全一致**，行号即 `plans` 数组下标（从 1 开始） |
+| `slot_limits` | 每个相关 rank 的槽位上限（正整数）；组成员与出现计划的 rank 都必须给出 |
+| `candidates` | 至多 **8** 条允许提前的 WAIT 候选，每条含 `rank`、`wait_line`（WAIT 原行号）、`target_ibarrier_line`（同 rank 的目标 IBARRIER 行号，WAIT 移到该行**之前**） |
+| `max_moved_waits` | 可选，实际最多提前的条数（0–8），缺省取候选数 |
+
+候选的硬性合法性（任一不满足返回 422，并带 `rank`/`line`）：
+
+* `wait_line` 指向的必须是 WAIT，`target_ibarrier_line` 指向的必须是同 rank 的 IBARRIER；
+* 目标 IBARRIER 必须**严格位于该 WAIT 对应发起之后、WAIT 原位置之前**——
+  即 WAIT 只能提前、且仍晚于自己的发起；
+* 同一 WAIT 不允许出现两条候选；
+* 计划中每个 IBARRIER 必须在同 rank 内有且仅有一条引用其句柄的 WAIT
+  （每次发起对应一条 WAIT，槽位才有明确的释放点）。
+
+同一插入点（同一目标 IBARRIER 行）的多条 WAIT 按它们在**原计划中的先后
+顺序**插入。
+
+### 求解与响应
+
+候选上限 8 → 子集空间只有 2⁸=256，服务端按“移动条数升序、同条数按候选
+序号字典序”穷举，对每个子集用与分析引擎同语义的事件驱动仿真检查
+**全程不超槽位上限且能 completed**，首个可行子集即**移动 WAIT 最少**的
+确定性最优解。
+
+* 可行：`status="feasible"`，返回可**直接回送 `/api/analyze`** 的完整
+  `groups`+`plans`、各 rank 槽位峰值 `slot_peaks`、移动明细
+  `moved_waits`（含调整后的新行号 `new_line`）与 `moved_count`；
+* 无解：HTTP 200，`status="no_solution"`，并区分原因——
+  `original_plan_deadlock`（原计划同步语义已死锁，提前 WAIT 无法补齐
+  缺失的发起）、`slot_limit_unreachable`（穷举尽所有子集仍超限，附每个
+  rank 能达到的最小峰值 `min_peaks_seen`）、`max_moved_waits_exceeded`
+  （满足上限所需移动数超过预算）；
+* 输入不合法：HTTP 422，错误体与分析 API 同构。
+
+### 样例：有解
+
+两个 rank 都“连发两次再依次 WAIT”，原计划槽位峰值为 2；槽位上限只有
+1，各把第一条 WAIT 提前到第二个 IBARRIER 前即可：
+
+```bash
+curl -s -X POST http://localhost:8000/api/schedule \
+  -H 'Content-Type: application/json' \
+  --data-binary @samples/schedule/feasible.json
+```
+
+响应（节选）：
+
+```json
+{
+  "status": "feasible",
+  "slot_limits": {"r0": 1, "r1": 1},
+  "slot_peaks": {"r0": 1, "r1": 1},
+  "moved_count": 2,
+  "moved_waits": [
+    {"rank": "r0", "wait_line": 3, "target_ibarrier_line": 2, "new_line": 2},
+    {"rank": "r1", "wait_line": 3, "target_ibarrier_line": 2, "new_line": 2}
+  ],
+  "plans": { "r0": [ {"type": "IBARRIER", "group": "G0", "handle": "h0"},
+                     {"type": "WAIT", "handle": "h0"},
+                     {"type": "IBARRIER", "group": "G0", "handle": "h1"},
+                     {"type": "WAIT", "handle": "h1"} ],
+             "r1": [ "...同上..." ] }
+}
+```
+
+### 样例：无解
+
+三连发后才 WAIT（峰值 3），但每个 rank 只允许提前一条 WAIT，峰值最低
+只能压到 2，上限 1 不可达：
+
+```bash
+curl -s -X POST http://localhost:8000/api/schedule \
+  -H 'Content-Type: application/json' \
+  --data-binary @samples/schedule/no-solution.json
+```
+
+响应（节选）：
+
+```json
+{
+  "status": "no_solution",
+  "reason": "slot_limit_unreachable",
+  "slot_limits": {"r0": 1, "r1": 1},
+  "min_peaks_seen": {"r0": 2, "r1": 2},
+  "over_limit_ranks": {
+    "r0": {"limit": 1, "min_peak_seen": 2},
+    "r1": {"limit": 1, "min_peak_seen": 2}
+  },
+  "moved_waits": []
+}
+```
+
+一键复现三个规划请求（有解 / 槽位不可达 / 原计划死锁）：
+
+```bash
+bash scripts/schedule_requests.sh
+```
+
 ## 响应字段说明
 
 | 字段 | 含义 |
@@ -180,7 +290,7 @@ curl -s -X POST http://localhost:8000/api/analyze/dir -F path=samples/missing-in
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt   # 若系统缺 pip，可先用 get-pip.py 引导
-.venv/bin/python -m pytest tests/ -v             # 10 个用例：引擎 + 三种 API 入口 + 错误路径
+.venv/bin/python -m pytest tests/ -v             # 用例：引擎 + 三种分析入口 + 槽位规划器 + 错误路径
 .venv/bin/python scripts/selfcheck.py            # 不依赖 pytest，直接演练 samples/ 三个场景
 MPI_DATA_ROOT=. .venv/bin/python -m uvicorn app.main:app --port 8000
 # 此时目录入口的 path 与容器内一致，使用 samples/normal、samples/cross-group 等
@@ -190,9 +300,11 @@ MPI_DATA_ROOT=. .venv/bin/python -m uvicorn app.main:app --port 8000
 
 ```text
 app/engine.py        纯 Python 演练引擎（解析、推进、Tarjan 互等环、报告）
-app/main.py          FastAPI：JSON / multipart / 数据目录三个入口
-samples/             三类场景样例数据
-tests/               pytest 自测（10 用例）
+app/planner.py       槽位感知 WAIT 调度规划器（1:1 校验、候选子集穷举、事件驱动仿真）
+app/main.py          FastAPI：JSON / multipart / 数据目录三个分析入口 + /api/schedule
+samples/             分析场景样例数据 + schedule/ 下的有解/无解规划请求
+tests/               pytest 自测（引擎 10 用例 + 规划器 19 用例，含随机等价性与上千条调用性能用例）
 scripts/selfcheck.py 独立自检脚本
+scripts/schedule_requests.sh  /api/schedule 的有解与无解请求样例
 Dockerfile, docker-compose.yml, requirements*.txt
 ```

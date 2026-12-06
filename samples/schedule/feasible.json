@@ -1,0 +1,23 @@
+{
+  "groups": {"G0": ["r0", "r1"]},
+  "slot_limits": {"r0": 1, "r1": 1},
+  "max_moved_waits": 8,
+  "candidates": [
+    {"rank": "r0", "wait_line": 3, "target_ibarrier_line": 2},
+    {"rank": "r1", "wait_line": 3, "target_ibarrier_line": 2}
+  ],
+  "plans": {
+    "r0": [
+      {"type": "IBARRIER", "group": "G0", "handle": "h0"},
+      {"type": "IBARRIER", "group": "G0", "handle": "h1"},
+      {"type": "WAIT", "handle": "h0"},
+      {"type": "WAIT", "handle": "h1"}
+    ],
+    "r1": [
+      {"type": "IBARRIER", "group": "G0", "handle": "h0"},
+      {"type": "IBARRIER", "group": "G0", "handle": "h1"},
+      {"type": "WAIT", "handle": "h0"},
+      {"type": "WAIT", "handle": "h1"}
+    ]
+  }
+}

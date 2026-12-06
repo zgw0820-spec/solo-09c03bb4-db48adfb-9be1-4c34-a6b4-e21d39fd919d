@@ -18,6 +18,14 @@ from .engine import (
     parse_groups_text,
     parse_plan_text,
 )
+from .planner import (
+    MAX_MOVED_WAITS_LIMIT,
+    MoveCandidate,
+    build_feasible_response,
+    find_schedule,
+    prepare_plans,
+    validate_candidates,
+)
 
 DATA_ROOT = Path(os.environ.get("MPI_DATA_ROOT", "/data")).resolve()
 _RANK_FILE = re.compile(r"^rank_(?P<id>[A-Za-z0-9_\-\.]+)\.txt$")
@@ -35,6 +43,40 @@ class AnalyzeRequest(BaseModel):
     )
     plans: Dict[str, List[CallItem]] = Field(
         ..., description="每个 rank 的调用顺序，数组下标即行号（从 1 开始）"
+    )
+
+
+class MoveCandidateItem(BaseModel):
+    rank: str = Field(..., description="WAIT 所在 rank")
+    wait_line: int = Field(
+        ..., ge=1,
+        description="待提前 WAIT 在原计划中的物理行（plans 数组下标，从 1 开始）",
+    )
+    target_ibarrier_line: int = Field(
+        ..., ge=1,
+        description="同 rank 的目标 IBARRIER 物理行，WAIT 将移到该行之前；"
+                    "必须严格位于该 WAIT 对应发起之后、WAIT 原位置之前",
+    )
+
+
+class ScheduleRequest(BaseModel):
+    groups: Dict[str, List[str]] = Field(
+        ..., description="通信组成员表：组名 -> 成员 rank 列表（与 /api/analyze 一致）"
+    )
+    plans: Dict[str, List[CallItem]] = Field(
+        ..., description="每个 rank 的调用顺序，数组下标即行号（从 1 开始），与 /api/analyze 一致"
+    )
+    slot_limits: Dict[str, int] = Field(
+        ..., description="各 rank 的请求槽位上限：一次 IBARRIER 发起占 1 槽，对应 WAIT 返回释放"
+    )
+    candidates: List[MoveCandidateItem] = Field(
+        ...,
+        description=f"允许提前的 WAIT 候选，最多 {MAX_MOVED_WAITS_LIMIT} 条，超出返回 422",
+    )
+    max_moved_waits: Optional[int] = Field(
+        default=MAX_MOVED_WAITS_LIMIT,
+        ge=0, le=MAX_MOVED_WAITS_LIMIT,
+        description=f"实际最多提前的 WAIT 条数，0..{MAX_MOVED_WAITS_LIMIT}，缺省取候选数与硬上限的较小值",
     )
 
 
@@ -73,6 +115,102 @@ def analyze_json(req: AnalyzeRequest) -> dict:
     groups = {gid: list(dict.fromkeys(members)) for gid, members in req.groups.items()}
     raw = {rank: [item.model_dump() for item in ops] for rank, ops in req.plans.items()}
     return _run_analysis(groups, raw, from_files=False)
+
+
+@app.post("/api/schedule")
+def schedule_json(req: ScheduleRequest) -> dict:
+    """槽位感知的 WAIT 提前规划入口（JSON，计划格式与 /api/analyze 完全一致）。
+
+    在至多 ``max_moved_waits`` 条候选 WAIT 可提前的约束下，穷举候选子集，
+    返回移动 WAIT 最少、各 rank 全程不超槽位上限且能按原同步规则跑完的完整
+    计划；不存在这样的方案时返回 ``status=no_solution`` 与诊断信息。
+    输入本身不合法（未知组、1:1 配对破坏、候选非法等）返回 HTTP 422。
+    """
+    if not req.groups:
+        raise HTTPException(status_code=422, detail={"error": "通信组成员表为空"})
+    groups = {gid: list(dict.fromkeys(members)) for gid, members in req.groups.items()}
+    raw = {rank: [item.model_dump() for item in ops] for rank, ops in req.plans.items()}
+
+    try:
+        plans = prepare_plans(groups, raw)
+
+        all_ranks: List[str] = []
+        for members in groups.values():
+            for r in members:
+                if r not in all_ranks:
+                    all_ranks.append(r)
+        for r in plans:
+            if r not in all_ranks:
+                all_ranks.append(r)
+
+        # 槽位上限：每个相关 rank 都必须给出，且为正整数。
+        for rank, limit in req.slot_limits.items():
+            if limit < 1:
+                raise EngineError(
+                    f"rank {rank} 的槽位上限必须 >= 1，实际为 {limit}",
+                    rank=rank, source="json",
+                )
+        missing = [r for r in all_ranks if r not in req.slot_limits]
+        if missing:
+            raise EngineError(
+                f"以下 rank 缺少槽位上限: {', '.join(sorted(missing))}",
+                source="json",
+            )
+        unknown = sorted(set(req.slot_limits) - set(all_ranks))
+        if unknown:
+            raise EngineError(
+                f"槽位上限引用了不属于任何通信组、也没有计划的 rank: {', '.join(unknown)}",
+                source="json",
+            )
+        slot_limits = {r: req.slot_limits[r] for r in all_ranks}
+
+        if len(req.candidates) > MAX_MOVED_WAITS_LIMIT:
+            raise EngineError(
+                f"最多只允许 {MAX_MOVED_WAITS_LIMIT} 条提前候选，"
+                f"实际收到 {len(req.candidates)} 条",
+                source="json",
+            )
+        candidates = [
+            MoveCandidate(
+                index=i,
+                rank=item.rank,
+                wait_line=item.wait_line,
+                target_line=item.target_ibarrier_line,
+            )
+            for i, item in enumerate(req.candidates)
+        ]
+        validate_candidates(candidates, plans)
+
+        budget = req.max_moved_waits
+        if budget is None:
+            budget = len(candidates)
+        if budget > len(candidates):
+            budget = len(candidates)
+
+        result = find_schedule(groups, plans, slot_limits, candidates)
+
+        if result["status"] != "feasible":
+            return result
+
+        # 预算约束：枚举器按移动数升序返回全局最优；若最优仍超预算，
+        # 说明所有不超预算的子集都已验证失败，按无解处理。
+        if len(result["selected"]) > budget:
+            return {
+                "status": "no_solution",
+                "reason": "max_moved_waits_exceeded",
+                "message": (
+                    f"满足槽位上限至少需要移动 {len(result['selected'])} 条 WAIT，"
+                    f"超过 max_moved_waits={budget}"
+                ),
+                "slot_limits": slot_limits,
+                "min_moves_required": len(result["selected"]),
+                "subsets_checked": result["subsets_checked"],
+                "moved_waits": [],
+            }
+
+        return build_feasible_response(groups, plans, slot_limits, result)
+    except EngineError as exc:
+        raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
 
 
 @app.post("/api/analyze/files")
